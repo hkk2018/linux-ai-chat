@@ -20,6 +20,11 @@ cp "$SCRIPT_DIR/ai-chat.py" "$BIN_DIR/ai-chat"
 chmod +x "$BIN_DIR/ai-chat"
 echo "✓ Installed ai-chat to $BIN_DIR/ai-chat"
 
+# Install Python dependencies
+echo "Installing Python dependencies..."
+pip install --user tiktoken >/dev/null 2>&1
+echo "✓ Installed tiktoken"
+
 # Create config if not exists
 if [[ ! -f "$CONFIG_FILE" ]]; then
     cat > "$CONFIG_FILE" << 'EOF'

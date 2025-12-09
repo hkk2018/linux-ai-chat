@@ -13,6 +13,7 @@ import threading
 import os
 import time
 from datetime import datetime
+import tiktoken
 
 CONFIG_FILE = os.path.expanduser("~/.config/ai-context-menu/config")
 HISTORY_DIR = os.path.expanduser("~/.config/ai-context-menu/history")
@@ -37,6 +38,10 @@ class AIChatWindow(Gtk.Window):
         # Model name
         self.model = "llama-3.3-70b-versatile"
         self.model_display = "Llama 3.3"
+
+        # Token management
+        self.token_limit = 16000
+        self.encoder = tiktoken.get_encoding("cl100k_base")
 
         # Current chat
         self.current_chat_id = None
@@ -417,6 +422,15 @@ class AIChatWindow(Gtk.Window):
     def send_message(self, text):
         self.append_message("You", text, "user")
         self.messages.append({"role": "user", "content": text})
+
+        # Auto compact if tokens exceed limit
+        current_tokens = self.count_tokens()
+        if current_tokens > self.token_limit:
+            self.status_label.set_text("Auto compacting...")
+            self.entry.set_sensitive(False)
+            threading.Thread(target=self.do_compact_then_send, daemon=True).start()
+            return
+
         self.append_loading()
         self.entry.set_sensitive(False)
 
@@ -535,7 +549,7 @@ class AIChatWindow(Gtk.Window):
                     tokens = f"{tokens_int/1000:.1f}k"
             except:
                 pass
-            self.status_label.set_text(f"剩餘: {req} req | {tokens} tokens")
+            self.status_label.set_text(f"Remaining: {req} req | {tokens} tokens")
 
         # Save chat after each response
         self.save_chat()
@@ -550,6 +564,98 @@ class AIChatWindow(Gtk.Window):
                 clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
                 clipboard.set_text(msg["content"], -1)
                 break
+
+    def count_tokens(self, messages=None):
+        """Count tokens in messages using tiktoken"""
+        if messages is None:
+            messages = self.messages
+        total = 0
+        for msg in messages:
+            total += len(self.encoder.encode(msg.get("content", "")))
+        return total
+
+    def do_compact_then_send(self):
+        """Compact then continue sending the message"""
+        try:
+            # Save the last user message (the one we want to send)
+            last_user_msg = self.messages[-1]
+
+            # Compact all messages except the last user message
+            self._perform_compact(self.messages[:-1])
+
+            # Re-add the user message
+            self.messages.append(last_user_msg)
+
+            # Now call the API
+            GLib.idle_add(self.append_loading)
+            self.call_api()
+
+        except Exception as e:
+            GLib.idle_add(lambda: self.status_label.set_text(f"Compact failed: {str(e)}"))
+            GLib.idle_add(lambda: self.entry.set_sensitive(True))
+
+    def _perform_compact(self, messages_to_compact):
+        """Perform the actual compacting"""
+        # Build conversation text for summary
+        conv_text = ""
+        for msg in messages_to_compact[1:]:  # Skip system message
+            role = "User" if msg["role"] == "user" else "Assistant"
+            conv_text += f"{role}: {msg['content']}\n\n"
+
+        # Ask AI to summarize
+        summary_prompt = {
+            "role": "user",
+            "content": f"""Please summarize the following conversation into a concise summary that captures all key points, decisions, and context. Keep it under 500 words.
+
+Conversation:
+{conv_text}
+
+Summary:"""
+        }
+
+        payload = json.dumps({
+            "model": self.model,
+            "messages": [messages_to_compact[0], summary_prompt],
+            "temperature": 0.3,
+            "max_tokens": 1024
+        })
+
+        result = subprocess.run(
+            ["curl", "-s", "--max-time", "60",
+             "https://api.groq.com/openai/v1/chat/completions",
+             "-H", f"Authorization: Bearer {self.api_key}",
+             "-H", "Content-Type: application/json",
+             "-d", payload],
+            capture_output=True,
+            text=True
+        )
+
+        response = json.loads(result.stdout)
+        summary = response["choices"][0]["message"]["content"]
+
+        # Replace messages with system + summary
+        old_tokens = self.count_tokens(messages_to_compact)
+        self.messages = [
+            messages_to_compact[0],  # Keep system message
+            {
+                "role": "assistant",
+                "content": f"[Conversation Summary]\n{summary}"
+            }
+        ]
+        new_tokens = self.count_tokens()
+
+        # Update UI with compact info
+        GLib.idle_add(lambda: self.refresh_chat_display())
+        GLib.idle_add(lambda: self.status_label.set_text(f"Compacted: {old_tokens} → {new_tokens} tokens"))
+
+    def refresh_chat_display(self):
+        """Refresh the chat display with current messages"""
+        self.chat_buffer.set_text("")
+        for msg in self.messages[1:]:  # Skip system
+            if msg["role"] == "user":
+                self.append_message("You", msg["content"], "user")
+            elif msg["role"] == "assistant":
+                self.append_message(self.model_display, msg["content"], "assistant")
 
     def show_error(self, message):
         dialog = Gtk.MessageDialog(
