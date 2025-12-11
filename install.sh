@@ -22,8 +22,8 @@ echo "✓ Installed ai-chat to $BIN_DIR/ai-chat"
 
 # Install Python dependencies
 echo "Installing Python dependencies..."
-pip install --user tiktoken >/dev/null 2>&1
-echo "✓ Installed tiktoken"
+pip install --user tiktoken markdown >/dev/null 2>&1
+echo "✓ Installed tiktoken, markdown"
 
 # Create config if not exists
 if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -92,6 +92,23 @@ else
 fi
 
 echo
+echo "=== Setting up Daemon Service ==="
+echo
+
+# Install systemd user service
+SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+mkdir -p "$SYSTEMD_USER_DIR"
+cp "$SCRIPT_DIR/ai-chat.service" "$SYSTEMD_USER_DIR/"
+
+# Reload and enable service
+systemctl --user daemon-reload
+systemctl --user enable ai-chat.service
+systemctl --user restart ai-chat.service
+
+echo "✓ Daemon service installed and started"
+echo "  (Window will open instantly on Ctrl+Shift+A)"
+
+echo
 echo "=== Installation Complete ==="
 echo
 echo "Usage:"
@@ -103,7 +120,13 @@ echo "Features:"
 echo "  - ChatGPT-like interface with chat history"
 echo "  - Follow-up questions supported"
 echo "  - Shows remaining API quota"
+echo "  - Instant startup (daemon preloads window)"
 echo
 echo "To change the shortcut:"
 echo "  Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts"
+echo
+echo "Daemon commands:"
+echo "  systemctl --user status ai-chat    # Check status"
+echo "  systemctl --user restart ai-chat   # Restart daemon"
+echo "  systemctl --user stop ai-chat      # Stop daemon"
 echo

@@ -6,14 +6,20 @@ With chat history sidebar
 
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk, GLib, Pango
+gi.require_version('WebKit2', '4.0')
+from gi.repository import Gtk, Gdk, GLib, Pango, WebKit2
 import subprocess
 import json
 import threading
 import os
 import time
+import socket
+import sys
 from datetime import datetime
 import tiktoken
+import markdown
+
+SOCKET_PATH = os.path.expanduser("~/.cache/ai-chat.sock")
 
 CONFIG_FILE = os.path.expanduser("~/.config/ai-context-menu/config")
 HISTORY_DIR = os.path.expanduser("~/.config/ai-context-menu/history")
@@ -176,47 +182,17 @@ class AIChatWindow(Gtk.Window):
         chat_vbox.set_margin_bottom(10)
         hbox.pack_start(chat_vbox, True, True, 0)
 
-        # Chat display
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_vexpand(True)
-        chat_vbox.pack_start(scroll, True, True, 0)
+        # Chat display using WebKit for Markdown rendering
+        self.webview = WebKit2.WebView()
+        self.webview.set_vexpand(True)
+        # Transparent background
+        self.webview.set_background_color(Gdk.RGBA(0.118, 0.118, 0.118, 1.0))
+        chat_vbox.pack_start(self.webview, True, True, 0)
 
-        self.chat_view = Gtk.TextView()
-        self.chat_view.set_name("chat-view")
-        self.chat_view.set_editable(False)
-        self.chat_view.set_cursor_visible(False)
-        self.chat_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.chat_view.set_left_margin(15)
-        self.chat_view.set_right_margin(15)
-        self.chat_view.set_top_margin(15)
-        self.chat_view.set_bottom_margin(15)
-        # Apply CSS for background and selection colors
-        chat_css = Gtk.CssProvider()
-        chat_css.load_from_data(b"""
-        #chat-view, #chat-view text {
-            background-color: #1e1e1e;
-            color: #ffffff;
-        }
-        #chat-view text selection {
-            background-color: #4a9f7f;
-            color: #ffffff;
-        }
-        #chat-view:selected, #chat-view text:selected {
-            background-color: #4a9f7f;
-            color: #ffffff;
-        }
-        """)
-        self.chat_view.get_style_context().add_provider(chat_css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-        scroll.add(self.chat_view)
-
-        self.chat_buffer = self.chat_view.get_buffer()
-        self.chat_buffer.create_tag("user", foreground="#00FF7F", weight=Pango.Weight.BOLD)
-        self.chat_buffer.create_tag("assistant", foreground="#00BFFF", weight=Pango.Weight.BOLD)
-        self.chat_buffer.create_tag("content", foreground="#FFFFFF")
-        self.chat_buffer.create_tag("loading", foreground="#AAAAAA", style=Pango.Style.ITALIC)
-
-        self.scroll_window = scroll
+        # Initialize chat content
+        self.chat_html_content = []
+        # Delay WebView initialization for faster window startup
+        GLib.idle_add(self._update_webview)
 
         # Input area
         input_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -335,7 +311,7 @@ class AIChatWindow(Gtk.Window):
 
     def refresh_chat_display(self):
         """Refresh the chat view with current messages"""
-        self.chat_buffer.set_text("")
+        self.chat_html_content = []
 
         for msg in self.messages:
             if msg['role'] == 'system':
@@ -383,7 +359,8 @@ class AIChatWindow(Gtk.Window):
         ]
 
         # Clear display
-        self.chat_buffer.set_text("")
+        self.chat_html_content = []
+        self._update_webview()
 
         # If initial text, send it
         if initial_text.strip():
@@ -398,9 +375,17 @@ class AIChatWindow(Gtk.Window):
 
     def on_key_press(self, widget, event):
         if event.keyval == Gdk.KEY_Escape:
-            self.close()
+            self.hide()  # Hide instead of close for daemon mode
             return True
         return False
+
+    def activate_with_text(self, text):
+        """Show window and optionally start new chat with text"""
+        if text.strip():
+            self.start_new_chat(text)
+        self.show_all()
+        self.present()
+        self.entry.grab_focus()
 
     def on_send(self, widget):
         text = self.entry.get_text().strip()
@@ -439,36 +424,128 @@ class AIChatWindow(Gtk.Window):
         thread.start()
 
     def append_message(self, sender, text, tag_name):
-        end_iter = self.chat_buffer.get_end_iter()
+        """Add a message to the chat display"""
+        color = "#00FF7F" if tag_name == "user" else "#00BFFF"
+        # Convert markdown to HTML for assistant messages
+        if tag_name == "assistant":
+            html_content = markdown.markdown(text, extensions=['fenced_code', 'tables'])
+        else:
+            html_content = f"<pre style='white-space: pre-wrap; margin: 0;'>{self._escape_html(text)}</pre>"
 
-        if self.chat_buffer.get_char_count() > 0:
-            self.chat_buffer.insert(end_iter, "\n\n")
-            end_iter = self.chat_buffer.get_end_iter()
-
-        self.chat_buffer.insert_with_tags_by_name(end_iter, f"{sender}:\n", tag_name)
-        end_iter = self.chat_buffer.get_end_iter()
-        self.chat_buffer.insert_with_tags_by_name(end_iter, text, "content")
-
-        GLib.idle_add(self.scroll_to_bottom)
+        self.chat_html_content.append(f"""
+            <div class="message {tag_name}">
+                <div class="sender" style="color: {color};">{sender}:</div>
+                <div class="content">{html_content}</div>
+            </div>
+        """)
+        self._update_webview()
 
     def append_loading(self):
-        end_iter = self.chat_buffer.get_end_iter()
-        self.chat_buffer.insert(end_iter, "\n\n")
-        end_iter = self.chat_buffer.get_end_iter()
-        self.loading_mark = self.chat_buffer.create_mark("loading", end_iter, True)
-        self.chat_buffer.insert_with_tags_by_name(end_iter, "Loading...", "loading")
-        GLib.idle_add(self.scroll_to_bottom)
+        """Show loading indicator"""
+        self.loading_shown = True
+        self._update_webview()
 
     def remove_loading(self):
-        if hasattr(self, 'loading_mark'):
-            start = self.chat_buffer.get_iter_at_mark(self.loading_mark)
-            end = self.chat_buffer.get_end_iter()
-            self.chat_buffer.delete(start, end)
-            self.chat_buffer.delete_mark(self.loading_mark)
+        """Remove loading indicator"""
+        self.loading_shown = False
+        self._update_webview()
 
-    def scroll_to_bottom(self):
-        adj = self.scroll_window.get_vadjustment()
-        adj.set_value(adj.get_upper() - adj.get_page_size())
+    def _escape_html(self, text):
+        """Escape HTML special characters"""
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def _get_chat_css(self):
+        """Return CSS for chat styling"""
+        return """
+            body {
+                background-color: #1e1e1e;
+                color: #ffffff;
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+                font-size: 14px;
+                line-height: 1.6;
+                padding: 15px;
+                margin: 0;
+            }
+            .message {
+                margin-bottom: 20px;
+            }
+            .sender {
+                font-weight: bold;
+                margin-bottom: 5px;
+            }
+            .content {
+                color: #e0e0e0;
+            }
+            .content p {
+                margin: 0 0 10px 0;
+            }
+            .content pre {
+                background-color: #2d2d2d;
+                border-radius: 6px;
+                padding: 12px;
+                overflow-x: auto;
+                white-space: pre-wrap;
+                word-wrap: break-word;
+            }
+            .content code {
+                background-color: #2d2d2d;
+                padding: 2px 6px;
+                border-radius: 4px;
+                font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+                font-size: 13px;
+            }
+            .content pre code {
+                background-color: transparent;
+                padding: 0;
+            }
+            .content table {
+                border-collapse: collapse;
+                margin: 10px 0;
+            }
+            .content th, .content td {
+                border: 1px solid #444;
+                padding: 8px 12px;
+            }
+            .content th {
+                background-color: #2d2d2d;
+            }
+            .content ul, .content ol {
+                margin: 10px 0;
+                padding-left: 25px;
+            }
+            .content blockquote {
+                border-left: 3px solid #4a9f7f;
+                margin: 10px 0;
+                padding-left: 15px;
+                color: #aaa;
+            }
+            .loading {
+                color: #888;
+                font-style: italic;
+            }
+        """
+
+    def _update_webview(self):
+        """Update the WebView with current chat content"""
+        loading_html = ""
+        if getattr(self, 'loading_shown', False):
+            loading_html = '<div class="loading">Loading...</div>'
+
+        html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <style>{self._get_chat_css()}</style>
+        </head>
+        <body>
+            {''.join(self.chat_html_content)}
+            {loading_html}
+            <script>window.scrollTo(0, document.body.scrollHeight);</script>
+        </body>
+        </html>
+        """
+        self.webview.load_html(html, "file:///")
 
     def call_api(self):
         try:
@@ -648,15 +725,6 @@ Summary:"""
         GLib.idle_add(lambda: self.refresh_chat_display())
         GLib.idle_add(lambda: self.status_label.set_text(f"Compacted: {old_tokens} → {new_tokens} tokens"))
 
-    def refresh_chat_display(self):
-        """Refresh the chat display with current messages"""
-        self.chat_buffer.set_text("")
-        for msg in self.messages[1:]:  # Skip system
-            if msg["role"] == "user":
-                self.append_message("You", msg["content"], "user")
-            elif msg["role"] == "assistant":
-                self.append_message(self.model_display, msg["content"], "assistant")
-
     def show_error(self, message):
         dialog = Gtk.MessageDialog(
             transient_for=self,
@@ -682,13 +750,68 @@ def get_selected_text():
         return ""
 
 
+def send_to_daemon(text):
+    """Send activation message to running daemon"""
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(SOCKET_PATH)
+        sock.send(text.encode('utf-8'))
+        sock.close()
+        return True
+    except:
+        return False
+
+
+def start_socket_listener(win):
+    """Listen for activation messages from other instances"""
+    # Remove old socket if exists
+    if os.path.exists(SOCKET_PATH):
+        os.remove(SOCKET_PATH)
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(SOCKET_PATH)
+    sock.listen(1)
+
+    def listener():
+        while True:
+            try:
+                conn, _ = sock.accept()
+                data = conn.recv(4096).decode('utf-8')
+                conn.close()
+                # Activate window on main thread
+                GLib.idle_add(win.activate_with_text, data)
+            except:
+                break
+
+    thread = threading.Thread(target=listener, daemon=True)
+    thread.start()
+
+
 def main():
+    # Check for --daemon flag
+    daemon_mode = "--daemon" in sys.argv
+
     selected = get_selected_text()
-    win = AIChatWindow(initial_text=selected)
-    win.connect("destroy", Gtk.main_quit)
-    win.show_all()
-    win.present()
-    Gtk.main()
+
+    if daemon_mode:
+        # Start as daemon - create window but keep hidden
+        win = AIChatWindow(initial_text="")
+        win.connect("delete-event", lambda w, e: w.hide() or True)  # Hide on close, don't quit
+        start_socket_listener(win)
+        # Don't show window, just run GTK main loop
+        Gtk.main()
+    else:
+        # Normal mode - try to connect to daemon first
+        if send_to_daemon(selected):
+            # Daemon exists, message sent, exit
+            sys.exit(0)
+
+        # No daemon, start normally
+        win = AIChatWindow(initial_text=selected)
+        win.connect("destroy", Gtk.main_quit)
+        win.show_all()
+        win.present()
+        Gtk.main()
 
 
 if __name__ == "__main__":
