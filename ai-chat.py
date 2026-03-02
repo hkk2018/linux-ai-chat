@@ -24,6 +24,16 @@ SOCKET_PATH = os.path.expanduser("~/.cache/ai-chat.sock")
 CONFIG_FILE = os.path.expanduser("~/.config/ai-context-menu/config")
 HISTORY_DIR = os.path.expanduser("~/.config/ai-context-menu/history")
 
+# Available models on Groq (free tier)
+MODELS = [
+    ("openai/gpt-oss-120b", "GPT-OSS 120B"),
+    ("moonshotai/kimi-k2-instruct", "Kimi K2"),
+    ("qwen/qwen3-32b", "Qwen3 32B"),
+    ("meta-llama/llama-4-scout-17b-16e-instruct", "Llama 4 Scout"),
+    ("llama-3.3-70b-versatile", "Llama 3.3 70B"),
+    ("llama-3.1-8b-instant", "Llama 3.1 8B"),
+]
+
 class AIChatWindow(Gtk.Window):
     def __init__(self, initial_text=""):
         super().__init__(title="AI Chat")
@@ -41,9 +51,9 @@ class AIChatWindow(Gtk.Window):
             self.show_error("GROQ_API_KEY not found in config")
             return
 
-        # Model name
-        self.model = "llama-3.3-70b-versatile"
-        self.model_display = "Llama 3.3"
+        # Model name (default to first in list)
+        self.model = MODELS[0][0]
+        self.model_display = MODELS[0][1]
 
         # Token management
         self.token_limit = 16000
@@ -53,6 +63,10 @@ class AIChatWindow(Gtk.Window):
         self.current_chat_id = None
         self.chat_title = ""
         self.messages = []
+
+        # Auto-scroll control
+        self.should_scroll_to_new_message = False
+        self.new_message_id = None
 
         self.initial_text = initial_text
         self.setup_css()
@@ -102,6 +116,16 @@ class AIChatWindow(Gtk.Window):
         }
         .new-chat-btn label {
             color: #ffffff;
+        }
+        combobox button {
+            background: #2d2d2d;
+            color: #e0e0e0;
+            border: 1px solid #555;
+            border-radius: 4px;
+            padding: 4px 8px;
+        }
+        combobox button:hover {
+            background: #3d3d3d;
         }
         .input-entry {
             background-color: #2d2d2d;
@@ -173,6 +197,27 @@ class AIChatWindow(Gtk.Window):
         self.history_listbox.connect("row-selected", self.on_history_selected)
         self.history_listbox.override_background_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.1, 0.1, 0.1, 1.0))
         scroll_sidebar.add(self.history_listbox)
+
+        # Model selector at bottom of sidebar
+        model_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        model_box.set_margin_start(8)
+        model_box.set_margin_end(8)
+        model_box.set_margin_bottom(8)
+        model_box.set_margin_top(4)
+
+        model_label = Gtk.Label(label="Model")
+        model_label.set_xalign(0)
+        model_label.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.5, 0.5, 0.5, 1.0))
+        model_box.pack_start(model_label, False, False, 0)
+
+        self.model_combo = Gtk.ComboBoxText()
+        for model_id, display_name in MODELS:
+            self.model_combo.append(model_id, display_name)
+        self.model_combo.set_active_id(self.model)
+        self.model_combo.connect("changed", self.on_model_changed)
+        model_box.pack_start(self.model_combo, False, False, 0)
+
+        sidebar.pack_end(model_box, False, False, 0)
 
         # === RIGHT CHAT AREA ===
         chat_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -369,6 +414,17 @@ class AIChatWindow(Gtk.Window):
         # Refresh history list
         self.load_history_list()
 
+    def on_model_changed(self, combo):
+        """Handle model selection change"""
+        model_id = combo.get_active_id()
+        if model_id:
+            self.model = model_id
+            # Find display name from MODELS list
+            for mid, display in MODELS:
+                if mid == model_id:
+                    self.model_display = display
+                    break
+
     def on_new_chat(self, widget):
         """Handle new chat button click"""
         self.start_new_chat()
@@ -432,12 +488,21 @@ class AIChatWindow(Gtk.Window):
         else:
             html_content = f"<pre style='white-space: pre-wrap; margin: 0;'>{self._escape_html(text)}</pre>"
 
+        # Generate unique ID for this message
+        msg_id = f"msg-{len(self.chat_html_content)}"
+
         self.chat_html_content.append(f"""
-            <div class="message {tag_name}">
+            <div class="message {tag_name}" id="{msg_id}">
                 <div class="sender" style="color: {color};">{sender}:</div>
                 <div class="content">{html_content}</div>
             </div>
         """)
+
+        # If this is an assistant message, mark it for scrolling
+        if tag_name == "assistant":
+            self.new_message_id = msg_id
+            self.should_scroll_to_new_message = True
+
         self._update_webview()
 
     def append_loading(self):
@@ -531,6 +596,28 @@ class AIChatWindow(Gtk.Window):
         if getattr(self, 'loading_shown', False):
             loading_html = '<div class="loading">Loading...</div>'
 
+        # Smart scroll: only scroll to new message if user is already at bottom
+        scroll_script = ""
+        if self.should_scroll_to_new_message and self.new_message_id:
+            scroll_script = f"""
+            <script>
+            (function() {{
+                // Check if user is near bottom (within 100px)
+                var isAtBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 100);
+
+                if (isAtBottom) {{
+                    // Scroll to the start of the new assistant message
+                    var newMsg = document.getElementById('{self.new_message_id}');
+                    if (newMsg) {{
+                        newMsg.scrollIntoView({{ behavior: 'instant', block: 'start' }});
+                    }}
+                }}
+            }})();
+            </script>
+            """
+            # Reset the flag after using it
+            self.should_scroll_to_new_message = False
+
         html = f"""
         <!DOCTYPE html>
         <html>
@@ -541,7 +628,7 @@ class AIChatWindow(Gtk.Window):
         <body>
             {''.join(self.chat_html_content)}
             {loading_html}
-            <script>window.scrollTo(0, document.body.scrollHeight);</script>
+            {scroll_script}
         </body>
         </html>
         """
