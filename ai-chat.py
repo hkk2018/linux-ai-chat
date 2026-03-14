@@ -64,10 +64,6 @@ class AIChatWindow(Gtk.Window):
         self.chat_title = ""
         self.messages = []
 
-        # Auto-scroll control
-        self.should_scroll_to_new_message = False
-        self.new_message_id = None
-
         self.initial_text = initial_text
         self.setup_css()
         self.setup_ui()
@@ -236,8 +232,9 @@ class AIChatWindow(Gtk.Window):
 
         # Initialize chat content
         self.chat_html_content = []
+        self.webview_initialized = False
         # Delay WebView initialization for faster window startup
-        GLib.idle_add(self._update_webview)
+        GLib.idle_add(self._init_webview)
 
         # Input area
         input_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -362,9 +359,12 @@ class AIChatWindow(Gtk.Window):
             if msg['role'] == 'system':
                 continue
             elif msg['role'] == 'user':
-                self.append_message("You", msg['content'], "user")
+                self.append_message("You", msg['content'], "user", reload=True)
             elif msg['role'] == 'assistant':
-                self.append_message(self.model_display, msg['content'], "assistant")
+                self.append_message(self.model_display, msg['content'], "assistant", reload=True)
+
+        # Full reload since we're loading history
+        self._reload_webview()
 
     def save_chat(self):
         """Save current chat to file"""
@@ -405,7 +405,7 @@ class AIChatWindow(Gtk.Window):
 
         # Clear display
         self.chat_html_content = []
-        self._update_webview()
+        self._reload_webview()
 
         # If initial text, send it
         if initial_text.strip():
@@ -479,7 +479,7 @@ class AIChatWindow(Gtk.Window):
         thread.daemon = True
         thread.start()
 
-    def append_message(self, sender, text, tag_name):
+    def append_message(self, sender, text, tag_name, reload=False):
         """Add a message to the chat display"""
         color = "#00FF7F" if tag_name == "user" else "#00BFFF"
         # Convert markdown to HTML for assistant messages
@@ -491,29 +491,25 @@ class AIChatWindow(Gtk.Window):
         # Generate unique ID for this message
         msg_id = f"msg-{len(self.chat_html_content)}"
 
-        self.chat_html_content.append(f"""
+        msg_html = f"""
             <div class="message {tag_name}" id="{msg_id}">
                 <div class="sender" style="color: {color};">{sender}:</div>
                 <div class="content">{html_content}</div>
             </div>
-        """)
+        """
+        self.chat_html_content.append(msg_html)
 
-        # If this is an assistant message, mark it for scrolling
-        if tag_name == "assistant":
-            self.new_message_id = msg_id
-            self.should_scroll_to_new_message = True
-
-        self._update_webview()
+        # If reload mode (loading history), don't append individually
+        if not reload:
+            self._append_message_to_webview(msg_html, scroll_to_bottom=True)
 
     def append_loading(self):
         """Show loading indicator"""
-        self.loading_shown = True
-        self._update_webview()
+        self._show_loading(True)
 
     def remove_loading(self):
         """Remove loading indicator"""
-        self.loading_shown = False
-        self._update_webview()
+        self._show_loading(False)
 
     def _escape_html(self, text):
         """Escape HTML special characters"""
@@ -584,40 +580,18 @@ class AIChatWindow(Gtk.Window):
                 padding-left: 15px;
                 color: #aaa;
             }
-            .loading {
+            #loading {
                 color: #888;
                 font-style: italic;
+                display: none;
+            }
+            #loading.show {
+                display: block;
             }
         """
 
-    def _update_webview(self):
-        """Update the WebView with current chat content"""
-        loading_html = ""
-        if getattr(self, 'loading_shown', False):
-            loading_html = '<div class="loading">Loading...</div>'
-
-        # Smart scroll: only scroll to new message if user is already at bottom
-        scroll_script = ""
-        if self.should_scroll_to_new_message and self.new_message_id:
-            scroll_script = f"""
-            <script>
-            (function() {{
-                // Check if user is near bottom (within 100px)
-                var isAtBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 100);
-
-                if (isAtBottom) {{
-                    // Scroll to the start of the new assistant message
-                    var newMsg = document.getElementById('{self.new_message_id}');
-                    if (newMsg) {{
-                        newMsg.scrollIntoView({{ behavior: 'instant', block: 'start' }});
-                    }}
-                }}
-            }})();
-            </script>
-            """
-            # Reset the flag after using it
-            self.should_scroll_to_new_message = False
-
+    def _init_webview(self):
+        """Initialize the WebView with base HTML structure"""
         html = f"""
         <!DOCTYPE html>
         <html>
@@ -626,13 +600,57 @@ class AIChatWindow(Gtk.Window):
             <style>{self._get_chat_css()}</style>
         </head>
         <body>
-            {''.join(self.chat_html_content)}
-            {loading_html}
-            {scroll_script}
+            <div id="chat-container"></div>
+            <div id="loading">Loading...</div>
         </body>
         </html>
         """
         self.webview.load_html(html, "file:///")
+        self.webview_initialized = True
+
+    def _reload_webview(self):
+        """Full reload of WebView (used when loading chat history)"""
+        messages_html = ''.join(self.chat_html_content)
+        html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <style>{self._get_chat_css()}</style>
+        </head>
+        <body>
+            <div id="chat-container">{messages_html}</div>
+            <div id="loading">Loading...</div>
+        </body>
+        </html>
+        """
+        self.webview.load_html(html, "file:///")
+
+    def _append_message_to_webview(self, msg_html, scroll_to_bottom=True):
+        """Append a message to WebView using JavaScript (no reload)"""
+        # Escape the HTML for JavaScript string
+        escaped_html = msg_html.replace('\\', '\\\\').replace('`', '\\`').replace('$', '\\$')
+
+        scroll_js = "window.scrollTo(0, document.body.scrollHeight);" if scroll_to_bottom else ""
+
+        js = f"""
+        (function() {{
+            var container = document.getElementById('chat-container');
+            if (container) {{
+                container.insertAdjacentHTML('beforeend', `{escaped_html}`);
+                {scroll_js}
+            }}
+        }})();
+        """
+        self.webview.run_javascript(js, None, None, None)
+
+    def _show_loading(self, show=True):
+        """Show or hide loading indicator"""
+        action = "add" if show else "remove"
+        js = f"document.getElementById('loading').classList.{action}('show');"
+        if show:
+            js += "window.scrollTo(0, document.body.scrollHeight);"
+        self.webview.run_javascript(js, None, None, None)
 
     def call_api(self):
         try:
