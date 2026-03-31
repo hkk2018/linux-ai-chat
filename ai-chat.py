@@ -631,14 +631,24 @@ class AIChatWindow(Gtk.Window):
         # Escape the HTML for JavaScript string
         escaped_html = msg_html.replace('\\', '\\\\').replace('`', '\\`').replace('$', '\\$')
 
-        scroll_js = "window.scrollTo(0, document.body.scrollHeight);" if scroll_to_bottom else ""
-
         js = f"""
         (function() {{
             var container = document.getElementById('chat-container');
             if (container) {{
+                var scrollY = window.scrollY || window.pageYOffset || 0;
+                var innerH = window.innerHeight || document.documentElement.clientHeight;
+                var bodyH = document.body.scrollHeight;
+                var wasAtBottom = (scrollY + innerH) >= (bodyH - 80);
                 container.insertAdjacentHTML('beforeend', `{escaped_html}`);
-                {scroll_js}
+                if ({str(scroll_to_bottom).lower()} && wasAtBottom) {{
+                    setTimeout(function() {{
+                        var newMsg = container.lastElementChild;
+                        if (newMsg) {{
+                            var targetY = newMsg.offsetTop;
+                            window.scrollTo(0, targetY);
+                        }}
+                    }}, 80);
+                }}
             }}
         }})();
         """
@@ -647,9 +657,20 @@ class AIChatWindow(Gtk.Window):
     def _show_loading(self, show=True):
         """Show or hide loading indicator"""
         action = "add" if show else "remove"
-        js = f"document.getElementById('loading').classList.{action}('show');"
-        if show:
-            js += "window.scrollTo(0, document.body.scrollHeight);"
+        js = f"""
+        (function() {{
+            var scrollY = window.scrollY || window.pageYOffset || 0;
+            var innerH = window.innerHeight || document.documentElement.clientHeight;
+            var bodyH = document.body.scrollHeight;
+            var wasAtBottom = (scrollY + innerH) >= (bodyH - 80);
+            document.getElementById('loading').classList.{action}('show');
+            if ({'true' if show else 'false'} && wasAtBottom) {{
+                setTimeout(function() {{
+                    window.scrollTo(0, document.body.scrollHeight);
+                }}, 80);
+            }}
+        }})();
+        """
         self.webview.run_javascript(js, None, None, None)
 
     def call_api(self):
