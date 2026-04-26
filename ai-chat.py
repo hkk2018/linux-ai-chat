@@ -45,11 +45,12 @@ class AIChatWindow(Gtk.Window):
         # Ensure history directory exists
         os.makedirs(HISTORY_DIR, exist_ok=True)
 
-        # Load API key
+        # Load API key (prompt user if missing)
         self.api_key = self.load_api_key()
         if not self.api_key:
-            self.show_error("GROQ_API_KEY not found in config")
-            return
+            if not self.prompt_api_key(initial=True):
+                GLib.idle_add(self.close)
+                sys.exit(0)
 
         # Model name (default to first in list)
         self.model = MODELS[0][0]
@@ -78,10 +79,105 @@ class AIChatWindow(Gtk.Window):
             with open(CONFIG_FILE, 'r') as f:
                 for line in f:
                     if line.startswith('GROQ_API_KEY='):
-                        return line.split('=', 1)[1].strip().strip('"\'')
+                        key = line.split('=', 1)[1].strip().strip('"\'')
+                        if key and key != "your-api-key-here":
+                            return key
         except:
             pass
         return None
+
+    def save_api_key(self, key):
+        """Replace GROQ_API_KEY line, preserving the rest of the config."""
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        try:
+            with open(CONFIG_FILE, 'r') as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            lines = [
+                "# AI Context Menu Configuration\n",
+                "#\n",
+                "# Get your Groq API key from: https://console.groq.com/keys\n",
+                "#\n",
+            ]
+        replaced = False
+        for i, line in enumerate(lines):
+            if line.startswith('GROQ_API_KEY='):
+                lines[i] = f'GROQ_API_KEY="{key}"\n'
+                replaced = True
+                break
+        if not replaced:
+            if lines and not lines[-1].endswith('\n'):
+                lines[-1] += '\n'
+            lines.append(f'GROQ_API_KEY="{key}"\n')
+        with open(CONFIG_FILE, 'w') as f:
+            f.writelines(lines)
+        os.chmod(CONFIG_FILE, 0o600)
+        self.api_key = key
+
+    def prompt_api_key(self, initial=False):
+        """Show a dialog to enter/update the Groq API key. Returns True if saved."""
+        dialog = Gtk.Dialog(
+            title="Set Groq API Key" if initial else "Settings",
+            transient_for=self if self.get_realized() else None,
+            flags=0,
+        )
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Save", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        dialog.set_default_size(460, -1)
+
+        box = dialog.get_content_area()
+        box.set_spacing(8)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+
+        label = Gtk.Label()
+        label.set_markup(
+            'Enter your Groq API key.\n'
+            'Get one at: <a href="https://console.groq.com/keys">https://console.groq.com/keys</a>'
+        )
+        label.set_xalign(0)
+        label.set_line_wrap(True)
+        box.pack_start(label, False, False, 0)
+
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("gsk_...")
+        entry.set_visibility(False)
+        entry.set_activates_default(True)
+        if self.api_key:
+            entry.set_text(self.api_key)
+        box.pack_start(entry, False, False, 0)
+
+        show_check = Gtk.CheckButton(label="Show key")
+        show_check.connect("toggled", lambda btn: entry.set_visibility(btn.get_active()))
+        box.pack_start(show_check, False, False, 0)
+
+        error_label = Gtk.Label()
+        error_label.set_xalign(0)
+        error_label.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.9, 0.4, 0.4, 1.0))
+        box.pack_start(error_label, False, False, 0)
+
+        dialog.show_all()
+        error_label.hide()
+
+        saved = False
+        while True:
+            response = dialog.run()
+            if response == Gtk.ResponseType.OK:
+                key = entry.get_text().strip()
+                if not key or key == "your-api-key-here":
+                    error_label.set_text("Please enter a valid key.")
+                    error_label.show()
+                    continue
+                self.save_api_key(key)
+                saved = True
+                break
+            else:
+                break
+        dialog.destroy()
+        return saved
 
     def setup_css(self):
         css = b"""
@@ -214,6 +310,33 @@ class AIChatWindow(Gtk.Window):
         model_box.pack_start(self.model_combo, False, False, 0)
 
         sidebar.pack_end(model_box, False, False, 0)
+
+        # Settings button (above model selector)
+        settings_btn = Gtk.Button(label="⚙  Settings")
+        settings_btn.set_name("settings-button")
+        settings_btn.set_margin_start(8)
+        settings_btn.set_margin_end(8)
+        settings_btn.set_margin_bottom(6)
+        settings_btn.connect("clicked", self.on_settings)
+        settings_css = Gtk.CssProvider()
+        settings_css.load_from_data(b"""
+        #settings-button {
+            background-image: none;
+            background-color: #2d2d2d;
+            color: #e0e0e0;
+            border: 1px solid #555555;
+            border-radius: 6px;
+            padding: 6px;
+        }
+        #settings-button:hover {
+            background-color: #3d3d3d;
+        }
+        #settings-button label {
+            color: #e0e0e0;
+        }
+        """)
+        settings_btn.get_style_context().add_provider(settings_css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        sidebar.pack_end(settings_btn, False, False, 0)
 
         # === RIGHT CHAT AREA ===
         chat_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -424,6 +547,9 @@ class AIChatWindow(Gtk.Window):
                 if mid == model_id:
                     self.model_display = display
                     break
+
+    def on_settings(self, widget):
+        self.prompt_api_key(initial=False)
 
     def on_new_chat(self, widget):
         """Handle new chat button click"""
